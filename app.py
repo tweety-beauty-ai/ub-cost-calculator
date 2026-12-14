@@ -200,6 +200,76 @@ def lookup_costs(ean, market):
     return f, c, "real " + " + ".join(bits) + " EUR/unit"
 
 
+# ─── MARKET-SPECIFIC PURCHASE PRICE (Ed's Final_stock sheet) ──────────────────
+# Since 5 Nov 2026 Operations COGS uses a purchase price per EAN AND market
+# (Ed's FIFO ledger, scheduler PR779), falling back to CORE when a market has
+# none. Same rule here: with an EAN, each market uses its own average price
+# from Final_stock U:Z (SKU, Market, Total qty, Total cost, Avg price, Status);
+# a market not in the sheet uses the typed purchase price.
+
+MARKET_PRICE_SHEET_ID = "1Utj21_7zAKEBM6Wxe8bN9t8PoL_WwIkMWqiTHhrlLzg"
+MARKET_PRICE_ALIASES = {"AMAZON USA": "US", "AMAZON UK": "UK", "AMAZON CA": "CA",
+                        "AMAZON AU": "AU"}
+
+
+def _ean_key(ean):
+    """Compare EANs regardless of leading zeros (sheet has 14-digit GTINs)."""
+    e = "".join(ch for ch in str(ean) if ch.isdigit()).lstrip("0")
+    return e.zfill(13) if e else ""
+
+
+@st.cache_data(ttl=21600, show_spinner=False)      # 6h; Ed's sheet updates daily
+def _load_market_prices_cached():
+    # Raises on failure (not cached) so one bad read can't stick for 6 hours.
+    creds_info = _sheet_creds()
+    if not creds_info:
+        raise LookupError("not connected")
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    creds = service_account.Credentials.from_service_account_info(
+        creds_info, scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+    svc = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    rows = svc.spreadsheets().values().get(
+        spreadsheetId=MARKET_PRICE_SHEET_ID, range="Final_stock!U2:Z").execute().get("values", [])
+    out = {}
+    for r in rows:
+        if len(r) < 5:
+            continue
+        market = MARKET_PRICE_ALIASES.get(str(r[1]).strip().upper())
+        key = _ean_key(r[0])
+        try:
+            price = float(str(r[4]).replace(",", "."))
+        except ValueError:
+            continue
+        if key and market and price > 0:
+            status = str(r[5]).strip() if len(r) > 5 else ""
+            out[(key, market)] = (price, status)
+    return out, f"live sheet ({len(out)} EAN-market prices)"
+
+
+def load_market_prices():
+    """({(ean_key, market): (avg_price_eur, status)}, source)."""
+    try:
+        return _load_market_prices_cached()
+    except LookupError:
+        return {}, "not connected — typed price used"
+    except Exception as e:
+        return {}, f"unavailable ({type(e).__name__}) — typed price used"
+
+
+def purchase_for(ean, market, typed_eur):
+    """(purchase_eur, note): market-specific price if the sheet has it, else typed."""
+    if not ean:
+        return typed_eur, ""
+    table, _ = load_market_prices()
+    hit = table.get((_ean_key(ean), market))
+    if hit is None:
+        return typed_eur, ("no market-specific price — typed price used"
+                           if typed_eur > 0 else "no market-specific price — enter a purchase price")
+    price, status = hit
+    return price, f"market-specific purchase {price:.2f} EUR" + (f" ({status})" if status else "")
+
+
 # ─── PER-EAN FBA FEE (SellerSnap sheet → Keepa → flat sidebar) ────────────────
 # A flat FBA fee per market is wrong for most products: SellerSnap's real
 # per-SKU fee runs e.g. US $5.20–7.22, CA 5.29–9.72 CAD, UK £1.86–3.20,
@@ -421,12 +491,14 @@ st.subheader("COGS and ROI per market")
 _f, _c, _cost_src = load_cost_tables()
 ean_in = st.text_input(
     "EAN (optional)", value="", max_chars=14,
-    help="Enter the EAN to use this product's real per-unit freight and customs "
+    help="Enter the EAN to use this product's market-specific purchase price "
+         "(Ed's Final_stock sheet, same as Operations COGS), real per-unit freight and customs "
          "(COGS Shipping Calculator sheet) and its real FBA fee (SellerSnap export, "
-         "else Keepa for US/UK/CA) instead of the flat sidebar values.")
+         "else Keepa for US/UK/CA) instead of the typed/flat sidebar values.")
 ean_in = "".join(ch for ch in ean_in if ch.isdigit())
 _fba_tab, _fba_src = load_fba_table()
-st.caption(f"Cost sheet: {_cost_src} · FBA fees: {_fba_src}"
+_mp_tab, _mp_src = load_market_prices()
+st.caption(f"Purchase prices: {_mp_src} · Cost sheet: {_cost_src} · FBA fees: {_fba_src}"
            f" · Keepa fallback: {'on' if _keepa_key() else 'off (no keepa_key secret)'}")
 
 c1, c2, c3, c4, c5 = st.columns([1.2, 1, 1, 1, 1])
@@ -588,10 +660,12 @@ def calc_us(p_eur, s_usd):
                           + (f" · {cost_note}" if cost_note else "")
                           + (f" · FBA {fba_us_eff:.2f} USD ({fba_src})" if fba_src else "")))
 
-uk = calc_uk(purchase_eur, sell_gbp)
-au = calc_au(purchase_eur, sell_aud)
-ca = calc_ca(purchase_eur, sell_cad)
-us = calc_us(purchase_eur, sell_usd_in)
+# With an EAN, each market uses its own purchase price (Ed's sheet), else typed.
+pp = {mk: purchase_for(ean_in, mk, purchase_eur) for mk in ("UK", "AU", "CA", "US")}
+uk = calc_uk(pp["UK"][0], sell_gbp)
+au = calc_au(pp["AU"][0], sell_aud)
+ca = calc_ca(pp["CA"][0], sell_cad)
+us = calc_us(pp["US"][0], sell_usd_in)
 
 
 def max_buy_price(calc, sell, roi_target):
@@ -639,7 +713,9 @@ def render_market(title, d, has_sell, mbp_eur, market):
               f"{mbp_eur:.2f}" if mbp_eur is not None else "—")
     if mbp_eur is None:
         st.caption("Target ROI not reachable at this sell price, even at a zero purchase price.")
-    if purchase_eur <= 0:
+    if pp[market][1]:
+        st.caption(pp[market][1])
+    if pp[market][0] <= 0:
         st.caption(d["tax_note"])
         st.caption("Enter a purchase price above to see ROI and profit.")
         return
