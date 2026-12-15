@@ -231,19 +231,38 @@ def _load_market_prices_cached():
     svc = build("sheets", "v4", credentials=creds, cache_discovery=False)
     rows = svc.spreadsheets().values().get(
         spreadsheetId=MARKET_PRICE_SHEET_ID, range="Final_stock!U2:Z").execute().get("values", [])
-    out = {}
+    # Column U holds plain EANs AND listing SKUs (A1CA…, A2AU…, BW1_…): the EAN
+    # is the digit run at the END (taking all digits would grab the "1" of A1CA).
+    # One EAN+market can have several rows (plain + SKU, A1AU + A2AU):
+    #   units in stock → total cost / total qty across the rows;
+    #   all sold out  → last average of a SKU row (higher one if several).
+    def num(x):
+        try:
+            return float(str(x).replace(",", "."))
+        except ValueError:
+            return None
+
+    groups = {}
     for r in rows:
         if len(r) < 5:
             continue
         market = MARKET_PRICE_ALIASES.get(str(r[1]).strip().upper())
-        key = _ean_key(r[0])
-        try:
-            price = float(str(r[4]).replace(",", "."))
-        except ValueError:
+        m = re.search(r"(\d{8,})$", str(r[0]).strip())
+        price = num(r[4])
+        if not (m and market and price and price > 0):
             continue
-        if key and market and price > 0:
-            status = str(r[5]).strip() if len(r) > 5 else ""
-            out[(key, market)] = (price, status)
+        groups.setdefault((_ean_key(m.group(1)), market), []).append(
+            dict(price=price, qty=num(r[2]) or 0.0, cost=num(r[3]) or 0.0,
+                 is_sku=not str(r[0]).strip().isdigit(),
+                 status=str(r[5]).strip() if len(r) > 5 else ""))
+    out = {}
+    for key, g in groups.items():
+        qty = sum(x["qty"] for x in g)
+        if qty > 0:
+            out[key] = (sum(x["cost"] for x in g) / qty, f"In Stock, {qty:g} units")
+        else:
+            pool = [x for x in g if x["is_sku"]] or g
+            out[key] = (max(x["price"] for x in pool), "Out of Stock — last average")
     return out, f"live sheet ({len(out)} EAN-market prices)"
 
 
