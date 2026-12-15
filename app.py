@@ -504,11 +504,18 @@ st.caption(f"Purchase prices: {_mp_src} · Cost sheet: {_cost_src} · FBA fees: 
 c1, c2, c3, c4, c5 = st.columns([1.2, 1, 1, 1, 1])
 
 with c1:
-    purchase_eur = st.number_input(
-        "Purchase price (EUR, excl VAT)",
+    purchase_typed = st.number_input(
+        "Purchase price (EUR)",
         min_value=0.0, value=0.00, step=0.50, format="%.2f",
         help="Leave at 0 to see only the max buy price per market"
     )
+    purchase_incl_vat = st.toggle(
+        "Price incl. 21% VAT", value=False, key="purchase_incl_vat",
+        help="On: the price above includes Spanish VAT 21% and is divided by 1.21 "
+             "(VAT is recoverable, so all calculations use the price excl VAT)")
+    purchase_eur = purchase_typed / 1.21 if purchase_incl_vat else purchase_typed
+    if purchase_incl_vat and purchase_typed > 0:
+        st.caption(f"= {purchase_eur:.2f} EUR excl VAT")
     use_minimums = st.checkbox(
         "Target ROI = UB minimum per market", value=True,
         help="UK 15% · CA 20% · US 17% (UB minimums, Nov 2026). AU and China have no "
