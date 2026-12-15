@@ -90,6 +90,34 @@ def _fetch_live_rates_cached():
     # WAS cached — one bad fetch after the app woke up pinned the fallback
     # rates for a full hour, and each rerun in that hour re-cached the failure.
     errors = []
+    # 1st choice: average of the last 7 ECB fixings — same basis as Operations
+    # COGS ("today's rate (a 7-day average)", Ed, Dec 2026), so the calculator
+    # and SellerSnap convert at the same rate.
+    import datetime as _dt
+    start = (_dt.date.today() - _dt.timedelta(days=16)).isoformat()
+    for host in ("api.frankfurter.dev/v1", "api.frankfurter.app"):
+        try:
+            r = requests.get(f"https://{host}/{start}..",
+                             params={"base": "EUR", "from": "EUR",
+                                     "symbols": "GBP,AUD,USD,CAD,CNY", "to": "GBP,AUD,USD,CAD,CNY"},
+                             timeout=10)
+            r.raise_for_status()
+            series = r.json()["rates"]
+            days = sorted(series)[-7:]
+            if len(days) < 5:
+                raise ValueError(f"only {len(days)} fixings")
+            avg = lambda c: sum(series[d][c] for d in days) / len(days)
+            return {
+                "eur_gbp": round(avg("GBP"), 4),
+                "eur_aud": round(avg("AUD"), 4),
+                "eur_usd": round(avg("USD"), 4),
+                "usd_cad": round(avg("CAD") / avg("USD"), 4),
+                "eur_cny": round(avg("CNY"), 4),
+                "date": f"7-day avg {days[0]}…{days[-1]}",
+            }
+        except Exception as e:
+            errors.append(f"{host.split('/')[0]} 7-day: {type(e).__name__}")
+    # Fallback: latest single fixing.
     for url in RATES_URLS:
         for _ in range(2):
             try:
@@ -418,10 +446,11 @@ with st.sidebar:
         live, rates_err = fetch_live_rates()
         auto_rates = st.checkbox(
             "Auto-use live ECB rates", value=cfg.get("auto_rates", True), key="auto_rates",
-            help="On: every calculation uses the current ECB rate, so this app cannot "
-                 "drift away from the Products Analyzer. Off: the manual values below are used.")
+            help="On: every calculation uses the average of the last 7 ECB fixings — the same "
+                 "basis as Operations COGS in SellerSnap (falls back to the latest fixing). "
+                 "Off: the manual values below are used.")
         if live:
-            st.caption(f"Live ECB ({live['date']}): GBP {live['eur_gbp']} · AUD {live['eur_aud']} · "
+            st.caption(f"ECB {live['date']}: GBP {live['eur_gbp']} · AUD {live['eur_aud']} · "
                        f"USD {live['eur_usd']} · CAD/USD {live['usd_cad']} · CNY {live['eur_cny']}")
         else:
             st.caption(f"⚠️ Live rates unavailable ({rates_err}) — the manual values below are used.")
